@@ -5,6 +5,7 @@ on:
     branches:
       - main
     paths:
+      - '.github/workflows/release.yml'
       - 'package.json'
       - 'src/**'
       - 'Dockerfile'
@@ -83,12 +84,27 @@ jobs:
             echo "ℹ️ package.json not modified in this push"
           fi
 
+  validate:
+    name: Validate release
+    runs-on: ubuntu-latest
+    needs: check-version
+    if: needs.check-version.outputs.should_build == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+
   build-and-push:
     name: Build and Push Docker Image
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: check-version
-    if: needs.check-version.outputs.should_build == 'true'
+    needs: [check-version, validate]
+    if: needs.check-version.outputs.should_build == 'true' && github.ref == 'refs/heads/main'
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     permissions:
@@ -129,6 +145,7 @@ jobs:
             type=semver,pattern={{version}},value=${{ needs.check-version.outputs.current_version }}
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.check-version.outputs.current_version }}
             type=semver,pattern={{major}},value=${{ needs.check-version.outputs.current_version }}
+            type=sha,format=long
             type=raw,value=latest,enable=${{ needs.check-version.outputs.is_prerelease == 'false' }}
           labels: |
             org.opencontainers.image.title=Komodo MCP Server
@@ -284,7 +301,7 @@ jobs:
     needs: [check-version, build-and-push]
     if: needs.check-version.outputs.should_build == 'true'
     permissions:
-      actions: write       # Required for triggering publish-npm.yml via `gh workflow run`
+      contents: read
     steps:
       - name: Summary
         env:
@@ -303,27 +320,3 @@ jobs:
           
           [View Release](https://github.com/${{ github.repository }}/releases/tag/${VERSION}) · [Docker Image](https://${{ env.REGISTRY }}/${{ env.IMAGE_NAME }})
           EOF
-
-      # Trigger the npm publish workflow as a fresh top-level run.
-      #
-      # Why a separate dispatch instead of a reusable workflow (`uses:`)?
-      # npm Trusted Publishing matches the OIDC `workflow_ref` claim against the
-      # registered workflow filename. With a reusable workflow, `workflow_ref`
-      # points to the *caller* (release.yml), and npm only allows a single
-      # Trusted Publisher per package, which must point at publish-npm.yml.
-      # `gh workflow run publish-npm.yml` starts a top-level run whose
-      # workflow_ref matches the registered TP, allowing `npm publish` to
-      # authenticate via OIDC.
-      #
-      # Why not rely on the `release: [published]` trigger?
-      # When a release is created by the same workflow run, GitHub does not
-      # always re-fire the `release` event reliably, so we trigger explicitly.
-      - name: Trigger npm publish workflow
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "🚀 Triggering npm publish workflow..."
-          gh workflow run publish-npm.yml \
-            --repo ${{ github.repository }} \
-            --ref main
-          echo "✅ npm publish workflow triggered"
