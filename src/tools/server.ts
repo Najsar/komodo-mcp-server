@@ -89,24 +89,128 @@ export const listServersTool = defineTool({
 export const getServerStatsTool = defineTool({
   name: "komodo_server_stats",
   description:
-    "Get server health status and state. Returns whether the Periphery agent is reachable and the server is healthy. For detailed system metrics, use komodo_server_info.",
+    "Get server health and cached system metrics: CPU, load average, memory, swap, disk usage and network counters. Check refresh_ts for freshness. Disabled or unhealthy servers return health only. Optionally include hardware and OS information.",
   input: z.object({
     server: serverIdSchema.describe(PARAM_DESCRIPTIONS.SERVER_ID_FOR_STATS),
+    include_system: z.boolean().default(false).describe("Include hardware and OS information"),
   }),
   output: serverStatsOutputSchema,
-  annotations: { readOnlyHint: true },
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   _meta: { category: ToolCategories.SERVER },
   requiredScopes: [ToolScopes.READ],
   handler: async (args, { abortSignal }) => {
     const komodo = requireClient();
     await requireKomodoPermission({ type: "Server", id: args.server }, Types.PermissionLevel.Read);
-    const stats = await wrapApiCall(
-      `get stats for server '${args.server}'`,
+    const state = await wrapApiCall(
+      "getServerState",
       () => komodo.client.read("GetServerState", { server: args.server }),
       abortSignal,
     );
-    const payload = { server: args.server, status: stats.status };
-    return structured(payload, { text: renderServerStats(payload) });
+    const base = { server: args.server, status: state.status };
+    if (state.status !== "Ok") {
+      return structured(base, { text: renderServerStats(base) });
+    }
+    const metrics = await wrapApiCall(
+      "getSystemStats",
+      () => komodo.client.read("GetSystemStats", { server: args.server }),
+      abortSignal,
+    );
+    const system = args.include_system
+      ? await wrapApiCall(
+          "getSystemInformation",
+          () => komodo.client.read("GetSystemInformation", { server: args.server }),
+          abortSignal,
+        )
+      : undefined;
+    const payload = { ...base, metrics, ...(system ? { system } : {}) };
+    return structured(payload, {
+      text: renderServerStats(payload) + "\n\n" + JSON.stringify({ metrics, system }, null, 2),
+    });
+  },
+});
+
+export const getServerStatsHistoryTool = defineTool({
+  name: "komodo_server_stats_history",
+  description:
+    "Read one page of historical system metrics. Page 0 is newest; follow next_page for older data. Timestamps are Unix milliseconds. Granularity is sample aggregation interval, not total time range.",
+  input: z.object({
+    server: serverIdSchema,
+    granularity: z.nativeEnum(Types.Timelength).default(Types.Timelength.FiveMinutes),
+    page: z.number().int().min(0).max(10000).default(0),
+  }),
+  output: z.object({
+    server: z.string(),
+    stats: z.array(z.unknown()),
+    next_page: z.number().int().nullable().optional(),
+  }),
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  _meta: { category: ToolCategories.SERVER },
+  requiredScopes: [ToolScopes.READ],
+  handler: async (args, { abortSignal }) => {
+    const komodo = requireClient();
+    await requireKomodoPermission({ type: "Server", id: args.server }, Types.PermissionLevel.Read);
+    const result = await wrapApiCall(
+      "getHistoricalServerStats",
+      () =>
+        komodo.client.read("GetHistoricalServerStats", {
+          server: args.server,
+          granularity: args.granularity,
+          page: args.page,
+        }),
+      abortSignal,
+    );
+    const payload = { server: args.server, stats: result.stats, next_page: result.next_page };
+    return structured(payload, { text: JSON.stringify(payload) });
+  },
+});
+
+export const getServerProcessesTool = defineTool({
+  name: "komodo_server_processes",
+  description:
+    "List top host processes by CPU or memory, including PID, name, CPU percent (100% per core), memory MB and disk read/write KB/s. Command arguments and executable paths are intentionally excluded.",
+  input: z.object({
+    server: serverIdSchema,
+    sort_by: z.enum(["cpu", "memory"]).default("cpu"),
+    limit: z.number().int().min(1).max(100).default(20),
+  }),
+  output: z.object({
+    server: z.string(),
+    total: z.number().int(),
+    processes: z.array(
+      z.object({
+        pid: z.number(),
+        name: z.string(),
+        cpu_perc: z.number(),
+        mem_mb: z.number(),
+        disk_read_kb: z.number(),
+        disk_write_kb: z.number(),
+      }),
+    ),
+  }),
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  _meta: { category: ToolCategories.SERVER },
+  requiredScopes: [ToolScopes.READ],
+  handler: async (args, { abortSignal }) => {
+    const komodo = requireClient();
+    await requireKomodoPermission({ type: "Server", id: args.server }, Types.PermissionLevel.Read);
+    const result = await wrapApiCall(
+      "listSystemProcesses",
+      () => komodo.client.read("ListSystemProcesses", { server: args.server }),
+      abortSignal,
+    );
+    const processes = [...result]
+      .sort((a, b) => (args.sort_by === "memory" ? b.mem_mb - a.mem_mb : b.cpu_perc - a.cpu_perc))
+      .slice(0, args.limit)
+      .map(({ pid, name, cpu_perc, mem_mb, disk_read_kb, disk_write_kb }) => ({
+        pid,
+        name,
+        cpu_perc,
+        mem_mb,
+        disk_read_kb,
+        disk_write_kb,
+      }));
+    const payload = { server: args.server, total: result.length, processes };
+    return structured(payload, { text: JSON.stringify(payload) });
   },
 });
 
@@ -116,7 +220,7 @@ export const getServerStatsTool = defineTool({
 
 export const getServerInfoTool = defineTool({
   name: "komodo_server_info",
-  description: "Get detailed information about a specific server",
+  description: "Get Komodo server resource configuration. For system metrics and hardware, use komodo_server_stats.",
   input: z
     .object({
       server: serverIdSchema.describe(PARAM_DESCRIPTIONS.SERVER_ID),
